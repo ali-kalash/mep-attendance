@@ -68,7 +68,7 @@ function setup() {
   var rule = SpreadsheetApp.newDataValidation().requireValueInList(['Pending', 'Approved', 'Rejected'], true).build();
   dev.getRange('F2:F500').setDataValidation(rule);
 
-  var log = getOrCreate_(ss, 'Log', ['Server time', 'Employee', 'Action', 'Result', 'Latitude', 'Longitude', 'Accuracy (m)', 'Distance (m)', 'Device code']);
+  var log = getOrCreate_(ss, 'Log', ['Server time', 'Employee', 'Action', 'Result', 'Latitude', 'Longitude', 'Accuracy (m)', 'Distance (m)', 'Device code', 'Map']);
   log.hideSheet();
 
   // Daily check that moves each employee sheet to the new month.
@@ -248,13 +248,17 @@ function punch_(ctx, req) {
   var dist = distanceMeters_(lat, lng, oLat, oLng);
   var geo = { lat: lat, lng: lng, acc: acc, dist: Math.round(dist) };
 
-  if (!(acc > 0) || acc > 300) {
-    log_(ss, ctx.name, req.step, 'location_not_precise', geo, ctx.code);
-    return { ok: false, error: 'location_not_precise', accuracy: Math.round(acc) };
-  }
-  if (dist > radius + Math.min(acc, 50)) {
-    log_(ss, ctx.name, req.step, 'outside_office', geo, ctx.code);
-    return { ok: false, error: 'outside_office', distance: Math.round(dist) };
+  // Only "In" must be done at the office. The other buttons work anywhere,
+  // but their location is still required and saved in the Log.
+  if (req.step === 'in') {
+    if (!(acc > 0) || acc > 300) {
+      log_(ss, ctx.name, req.step, 'location_not_precise', geo, ctx.code);
+      return { ok: false, error: 'location_not_precise', accuracy: Math.round(acc) };
+    }
+    if (dist > radius + Math.min(acc, 50)) {
+      log_(ss, ctx.name, req.step, 'outside_office', geo, ctx.code);
+      return { ok: false, error: 'outside_office', distance: Math.round(dist) };
+    }
   }
 
   var sh = monthSheet_(ctx);
@@ -295,7 +299,8 @@ function log_(ss, name, action, result, geo, code) {
   var sh = ss.getSheetByName('Log');
   sh.appendRow([
     Utilities.formatDate(new Date(), TZ, 'dd-MM-yyyy HH:mm:ss'), name, action, result,
-    geo ? geo.lat : '', geo ? geo.lng : '', geo ? Math.round(geo.acc) : '', geo ? geo.dist : '', code || ''
+    geo ? geo.lat : '', geo ? geo.lng : '', geo ? Math.round(geo.acc) : '', geo ? geo.dist : '', code || '',
+    geo ? 'https://maps.google.com/?q=' + geo.lat + ',' + geo.lng : ''
   ]);
 }
 
