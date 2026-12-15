@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#FFFFFF">
+<title>MEP Attendance</title>
+<link rel="icon" href="mep-logo.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="app">
+  <header class="head">
+    <div class="badge" id="badge" hidden></div>
+    <div class="brand">
+      <img src="mep-logo.png" alt="Middle East Properties | دار الشرق الأوسط" class="logo">
+      <div class="brand-text">
+        <div class="gold"></div>
+        <p class="company">Middle East Properties Global</p>
+        <h1 id="hello">Attendance</h1>
+        <p class="muted small" id="dateText"></p>
+      </div>
+    </div>
+  </header>
+
+  <!-- Loading -->
+  <section id="vLoading" class="view">
+    <div class="card center"><p class="muted">Loading…</p></div>
+  </section>
+
+  <!-- Message screens: new phone / rejected / bad link / error -->
+  <section id="vMessage" class="view" hidden>
+    <div class="card msg">
+      <div class="msg-icon" id="msgIcon"></div>
+      <h2 id="msgTitle"></h2>
+      <p id="msgText" class="muted"></p>
+      <p id="msgCode" class="code" hidden></p>
+      <button type="button" class="btn-secondary" id="msgRetry">Check again</button>
+    </div>
+  </section>
+
+  <!-- Main -->
+  <section id="vMain" class="view" hidden>
+    <div class="card clock-card">
+      <div>
+        <span class="muted small">Current time</span>
+        <span class="clock" id="clock">--:--</span>
+      </div>
+      <span class="pill" id="statusPill" hidden></span>
+    </div>
+
+    <h2 class="section-title">Today</h2>
+    <div class="grid" id="steps"></div>
+    <p class="note" id="note">Tap the highlighted button. Times are taken from the office server, not from your phone.</p>
+    <p class="alert" id="alert" role="alert" hidden></p>
+
+    <div class="week-head">
+      <h2 class="section-title">This week</h2>
+      <span class="muted small" id="weekRange"></span>
+    </div>
+    <div class="card table">
+      <div class="trow thead"><span>Day</span><span>In</span><span>Brk out</span><span>Brk in</span><span>Out</span><span class="right">Status</span></div>
+      <div id="week"></div>
+    </div>
+  </section>
+</main>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
