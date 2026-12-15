@@ -1,6 +1,6 @@
 /**
  * MEP Attendance – Apps Script backend
- * Bound to the Google Sheet "Attendance Log Schedule".
+ * Works on the Google Sheet "Attendance Log Schedule" (opened by its id).
  *
  * Sheets used:
  *   Tiara, Sara      live month sheets (already exist, one per employee)
@@ -20,6 +20,10 @@ var STEPS = [
   { key: 'out',  col: 6, label: 'Out' }          // column F
 ];
 var TZ = 'Asia/Muscat';
+var SHEET_ID = '1IzS5lLmXCAfabcoM-L_-EciZDbV-dmy7bPlgfjwPxBM'; // Attendance Log Schedule
+
+/** Opens the sheet by id, so the code works whether or not it is attached to the sheet. */
+function ss_() { return SpreadsheetApp.openById(SHEET_ID); }
 var FIRST_ROW = 3;        // row of day 1
 var STATUS_COL = 8;       // column H
 
@@ -28,7 +32,7 @@ var STATUS_COL = 8;       // column H
 /* ------------------------------------------------------------------ */
 
 function setup() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = ss_();
   ss.setSpreadsheetTimeZone(TZ);
 
   var cfg = getOrCreate_(ss, 'Config', ['Key', 'Value', 'Notes']);
@@ -123,7 +127,7 @@ function json_(o) {
 /* ------------------------------------------------------------------ */
 
 function context_(req) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = ss_();
   var token = String(req.token || '');
   var device = String(req.device || '');
   if (!token || !/^[A-Za-z0-9-]{16,64}$/.test(device)) return { error: 'bad_request' };
@@ -296,7 +300,7 @@ function log_(ss, name, action, result, geo, code) {
 }
 
 function configValue_(key) {
-  var v = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Config').getDataRange().getValues();
+  var v = ss_().getSheetByName('Config').getDataRange().getValues();
   for (var i = 1; i < v.length; i++) if (String(v[i][0]) === key) return v[i][1];
   return '';
 }
@@ -315,7 +319,7 @@ function monthSheet_(ctx) {
 
 /** Runs every night (trigger made by setup). */
 function monthlyRollover() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = ss_();
   var emp = ss.getSheetByName('Employees').getDataRange().getValues();
   for (var i = 1; i < emp.length; i++) {
     var sh = ss.getSheetByName(String(emp[i][2]));
