@@ -17,8 +17,16 @@
   var CHECK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#147D87" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 
   /* ---------- device key (one per phone browser) ---------- */
+  // The key is kept in the page address (d=...) as well as in the browser's storage.
+  // Some iPhone browsers (private mode, links opened inside WhatsApp) forget storage,
+  // so the saved Home Screen link brings the same key back every time.
   function deviceKey() {
-    var k = null;
+    var k = params.get('d');
+    if (k && /^[A-Za-z0-9-]{16,64}$/.test(k)) {
+      try { localStorage.setItem('mep_att_device', k); } catch (e) {}
+      return k;
+    }
+    k = null;
     try { k = localStorage.getItem('mep_att_device'); } catch (e) {}
     if (!k) {
       k = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
@@ -57,7 +65,7 @@
   function handleError(res) {
     var e = res && res.error;
     if (e === 'device_pending') {
-      message('Waiting for approval', 'This phone is new. Ask Ali to approve it, then tap "Check again". Your device code is:', res.code);
+      message('Waiting for approval', 'This phone is new. Ask Ali to approve it, then tap "Check again". After that, add this page to your Home Screen and always open it from there. Your device code is:', res.code);
     } else if (e === 'device_rejected') {
       message('Phone not allowed', 'This phone is not approved for attendance. Please use your registered phone, or ask Ali.', res.code, '#8A3B1C');
     } else if (e === 'unknown_link') {
@@ -126,6 +134,9 @@
       wk.appendChild(row);
     });
     $('weekRange').textContent = st.week[0].date + ' – ' + st.week[6].date;
+    var standalone = window.navigator.standalone === true ||
+      (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+    $('homeTip').hidden = standalone;
     show('vMain');
   }
 
@@ -184,9 +195,16 @@
     $('clock').textContent = (h % 12 || 12) + ':' + String(m).padStart(2, '0') + ' ' + ap;
   }
 
+  function pinKeyInAddress() {
+    if (params.get('d')) return;
+    params.set('d', deviceKey());
+    try { history.replaceState(null, '', location.pathname + '?' + params.toString()); } catch (e) {}
+  }
+
   function load() {
     if (!token) { message('Link not recognised', 'Please open the personal link that Ali sent you.', null, '#8A3B1C'); return; }
     if (!API || API.indexOf('https://') !== 0) { message('Not set up yet', 'The attendance server address is missing.', null, '#8A3B1C'); return; }
+    pinKeyInAddress();
     call({ action: 'state' }).then(function (res) {
       if (res.ok) render(res); else handleError(res);
     }).catch(function () { handleError(null); });
