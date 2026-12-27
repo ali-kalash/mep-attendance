@@ -4,7 +4,13 @@
   var API = window.MEP_ATTENDANCE_API;
   var $ = function (id) { return document.getElementById(id); };
   var params = new URLSearchParams(location.search);
+  // The admin key comes from the link (?a=) the first time and is then remembered,
+  // so the installed app (which opens plain admin.html) still knows it.
   var adminKey = params.get('a') || '';
+  try {
+    if (adminKey) localStorage.setItem('mep_admin_key', adminKey);
+    else adminKey = localStorage.getItem('mep_admin_key') || '';
+  } catch (e) {}
   var tab = 'today';
   var data = null;          // last overview
   var month = null;         // last month opened
@@ -43,7 +49,7 @@
     return k;
   }
   function pinKey() {
-    if (params.get('d')) return;
+    if (params.get('d') || !params.get('a')) return;
     params.set('d', deviceKey());
     try { history.replaceState(null, '', location.pathname + '?' + params.toString()); } catch (e) {}
   }
