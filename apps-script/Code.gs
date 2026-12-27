@@ -23,7 +23,8 @@ var TZ = 'Asia/Muscat';
 var SHEET_ID = '1IzS5lLmXCAfabcoM-L_-EciZDbV-dmy7bPlgfjwPxBM'; // Attendance Log Schedule
 
 /** Opens the sheet by id, so the code works whether or not it is attached to the sheet. */
-function ss_() { return SpreadsheetApp.openById(SHEET_ID); }
+var _ss = null;
+function ss_() { return _ss || (_ss = SpreadsheetApp.openById(SHEET_ID)); }  // opened once per request
 var FIRST_ROW = 3;        // row of day 1
 var STATUS_COL = 8;       // column H
 
@@ -68,7 +69,7 @@ function setup() {
   var rule = SpreadsheetApp.newDataValidation().requireValueInList(['Pending', 'Approved', 'Rejected'], true).build();
   dev.getRange('F2:F500').setDataValidation(rule);
 
-  var log = getOrCreate_(ss, 'Log', ['Server time', 'Employee', 'Action', 'Result', 'Latitude', 'Longitude', 'Accuracy (m)', 'Distance (m)', 'Device code', 'Map']);
+  var log = getOrCreate_(ss, 'Log', ['Server time', 'Employee', 'Action', 'Result', 'Latitude', 'Longitude', 'Accuracy (m)', 'Distance (m)', 'Device code', 'Map', 'Server ms']);
   log.hideSheet();
 
   // Daily check that moves each employee sheet to the new month.
@@ -101,20 +102,27 @@ function doGet() {
 }
 
 function doPost(e) {
+  var t0 = Date.now();
   var req;
   try { req = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'bad_request' }); }
-  var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
   try {
     var ctx = context_(req);
     if (ctx.error) return json_({ ok: false, error: ctx.error, code: ctx.code });
-    if (req.action === 'state') return json_(state_(ctx));
-    if (req.action === 'punch') return json_(punch_(ctx, req));
-    return json_({ ok: false, error: 'bad_request' });
+    var out;
+    if (req.action === 'state') {
+      out = state_(ctx, readMonth_(ctx));
+    } else if (req.action === 'punch') {
+      // Only taps need the lock (two taps at the same moment must not overwrite each other).
+      var lock = LockService.getScriptLock();
+      lock.waitLock(20000);
+      try { out = punch_(ctx, req, t0); } finally { lock.releaseLock(); }
+    } else {
+      out = { ok: false, error: 'bad_request' };
+    }
+    out.ms = Date.now() - t0;
+    return json_(out);
   } catch (err) {
     return json_({ ok: false, error: 'server', message: String(err) });
-  } finally {
-    lock.releaseLock();
   }
 }
 
@@ -123,40 +131,83 @@ function json_(o) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Fast lookups (kept in memory by Google for 10 minutes)              */
+/* ------------------------------------------------------------------ */
+
+var CACHE_SECONDS = 600;
+
+/** token -> {name, sheet}. Re-read from the Employees tab at most every 10 minutes. */
+function employees_() {
+  var c = CacheService.getScriptCache();
+  var hit = c.get('employees');
+  if (hit) return JSON.parse(hit);
+  var v = ss_().getSheetByName('Employees').getDataRange().getValues();
+  var map = {};
+  for (var i = 1; i < v.length; i++) {
+    if (v[i][1]) map[String(v[i][1])] = { name: String(v[i][0]), sheet: String(v[i][2]) };
+  }
+  c.put('employees', JSON.stringify(map), CACHE_SECONDS);
+  return map;
+}
+
+var _cfg = null;
+function configValue_(key) {
+  if (!_cfg) {
+    var c = CacheService.getScriptCache();
+    var hit = c.get('config');
+    if (hit) { _cfg = JSON.parse(hit); }
+    else {
+      _cfg = {};
+      var v = ss_().getSheetByName('Config').getDataRange().getValues();
+      for (var i = 1; i < v.length; i++) _cfg[String(v[i][0])] = v[i][1];
+      c.put('config', JSON.stringify(_cfg), CACHE_SECONDS);
+    }
+  }
+  return _cfg[key] === undefined ? '' : _cfg[key];
+}
+
+/** Run this from the editor after editing Employees, Devices or Config, to apply changes at once. */
+function clearCache() {
+  CacheService.getScriptCache().removeAll(['employees', 'config']);
+}
+
+/* ------------------------------------------------------------------ */
 /* Who is calling, and is this phone approved?                         */
 /* ------------------------------------------------------------------ */
 
 function context_(req) {
-  var ss = ss_();
   var token = String(req.token || '');
   var device = String(req.device || '');
   if (!token || !/^[A-Za-z0-9-]{16,64}$/.test(device)) return { error: 'bad_request' };
 
-  var emp = ss.getSheetByName('Employees').getDataRange().getValues();
-  var person = null;
-  for (var i = 1; i < emp.length; i++) {
-    if (String(emp[i][1]) === token) { person = { name: String(emp[i][0]), sheet: String(emp[i][2]) }; break; }
-  }
+  var person = employees_()[token];
+  if (!person) { clearCache(); person = employees_()[token]; }   // a new employee added in the last 10 minutes
   if (!person) return { error: 'unknown_link' };
 
   var code = device.replace(/-/g, '').slice(0, 6).toUpperCase();
-  var devSh = ss.getSheetByName('Devices');
-  var devs = devSh.getDataRange().getValues();
-  var status = null;
-  for (var j = 1; j < devs.length; j++) {
-    if (String(devs[j][1]) === person.name && String(devs[j][3]) === device) { status = String(devs[j][5] || 'Pending'); break; }
-  }
-  if (status === null) {
-    devSh.appendRow([new Date(), person.name, code, device, String(req.ua || '').slice(0, 200), 'Pending']);
-    log_(ss, person.name, 'register', 'pending', null, code);
-    notify_(person.name, code);
-    status = 'Pending';
+  var c = CacheService.getScriptCache();
+  var devKey = 'dev:' + token + ':' + device;
+  var status = c.get(devKey);   // only "Approved" is cached, for 10 minutes
+
+  if (!status) {
+    var devSh = ss_().getSheetByName('Devices');
+    var devs = devSh.getDataRange().getValues();
+    status = null;
+    for (var j = 1; j < devs.length; j++) {
+      if (String(devs[j][1]) === person.name && String(devs[j][3]) === device) { status = String(devs[j][5] || 'Pending'); break; }
+    }
+    if (status === null) {
+      devSh.appendRow([new Date(), person.name, code, device, String(req.ua || '').slice(0, 200), 'Pending']);
+      log_(person.name, 'register', 'pending', null, code, null);
+      notify_(person.name, code);
+      status = 'Pending';
+    }
+    if (status === 'Approved') c.put(devKey, 'Approved', CACHE_SECONDS);
   }
   if (status === 'Rejected') return { error: 'device_rejected', code: code };
   if (status !== 'Approved') return { error: 'device_pending', code: code };
 
   person.code = code;
-  person.ss = ss;
   return person;
 }
 
@@ -172,29 +223,39 @@ function notify_(name, code) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Read state for the page                                             */
+/* Read the whole month in ONE call                                    */
 /* ------------------------------------------------------------------ */
 
-function state_(ctx) {
-  var sh = monthSheet_(ctx);
+function readMonth_(ctx) {
+  var sh = ss_().getSheetByName(ctx.sheet);
+  if (!sh) throw new Error('Sheet not found: ' + ctx.sheet);
   var now = new Date();
+  var ym = Utilities.formatDate(now, TZ, 'yyyy-MM');
+  var c = CacheService.getScriptCache();
+  if (c.get('month:' + ctx.sheet) !== ym) {
+    rolloverIfNeeded_(ss_(), sh);
+    c.put('month:' + ctx.sheet, ym, 21600);
+  }
+  return { sh: sh, now: now, grid: sh.getRange('A1:M33').getDisplayValues() };
+}
+
+function state_(ctx, m) {
+  var now = m.now, g = m.grid;
   var day = Number(Utilities.formatDate(now, TZ, 'd'));
-  var row = FIRST_ROW + day - 1;
-  var vals = sh.getRange(row, 1, 1, STATUS_COL).getDisplayValues()[0];
-
-  var times = STEPS.map(function (s) { return vals[s.col - 1]; });
+  var r = g[FIRST_ROW - 1 + day - 1];
+  var times = STEPS.map(function (s) { return r[s.col - 1]; });
   var next = nextStep_(times);
-
   return {
     ok: true,
     name: ctx.name,
     today: Utilities.formatDate(now, TZ, 'EEEE d MMMM yyyy'),
+    date: Utilities.formatDate(now, TZ, 'yyyy-MM-dd'),
     serverTime: Utilities.formatDate(now, TZ, 'h:mm a'),
     steps: STEPS.map(function (s, i) { return { key: s.key, label: s.label, time: times[i] }; }),
     next: next === -1 ? null : STEPS[next].key,
-    status: vals[STATUS_COL - 1],
-    settings: shiftTimes_(sh),
-    week: week_(sh, now)
+    status: r[STATUS_COL - 1],
+    settings: { in: g[2][12], bout: g[4][12], bin: g[5][12], out: g[6][12] },
+    week: week_(g, now)
   };
 }
 
@@ -203,24 +264,15 @@ function nextStep_(times) {
   return -1;
 }
 
-function shiftTimes_(sh) {
-  var v = sh.getRange('M3:M7').getDisplayValues();
-  return { in: v[0][0], bout: v[2][0], bin: v[3][0], out: v[4][0] };
-}
-
-function week_(sh, now) {
-  var month = sh.getRange('A1').getValue();
+function week_(g, now) {
   var y = Number(Utilities.formatDate(now, TZ, 'yyyy'));
-  var m = Number(Utilities.formatDate(now, TZ, 'M')) - 1;
+  var mo = Number(Utilities.formatDate(now, TZ, 'M')) - 1;
   var d = Number(Utilities.formatDate(now, TZ, 'd'));
-  var dow = new Date(y, m, d).getDay(); // 0 = Sunday
-  var lastDay = new Date(y, m + 1, 0).getDate();
-  var block = sh.getRange(FIRST_ROW, 1, lastDay, STATUS_COL).getDisplayValues();
+  var dow = new Date(y, mo, d).getDay(); // 0 = Sunday
   var out = [];
   for (var k = 0; k < 7; k++) {
-    var dt = new Date(y, m, d - dow + k);
-    var inMonth = dt.getMonth() === m;
-    var r = inMonth ? block[dt.getDate() - 1] : null;
+    var dt = new Date(y, mo, d - dow + k);
+    var r = dt.getMonth() === mo ? g[FIRST_ROW - 1 + dt.getDate() - 1] : null;
     out.push({
       day: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][dt.getDay()],
       date: dt.getDate() + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][dt.getMonth()],
@@ -236,53 +288,49 @@ function week_(sh, now) {
 /* Record a tap                                                        */
 /* ------------------------------------------------------------------ */
 
-function punch_(ctx, req) {
-  var ss = ctx.ss;
+function punch_(ctx, req, t0) {
   var lat = Number(req.lat), lng = Number(req.lng), acc = Number(req.acc);
   if (!isFinite(lat) || !isFinite(lng)) {
-    log_(ss, ctx.name, req.step, 'no_location', null, ctx.code);
+    log_(ctx.name, req.step, 'no_location', null, ctx.code, t0);
     return { ok: false, error: 'no_location' };
   }
-  var oLat = Number(configValue_('OfficeLat')), oLng = Number(configValue_('OfficeLng'));
+  var dist = distanceMeters_(lat, lng, Number(configValue_('OfficeLat')), Number(configValue_('OfficeLng')));
   var radius = Number(configValue_('RadiusMeters')) || 150;
-  var dist = distanceMeters_(lat, lng, oLat, oLng);
   var geo = { lat: lat, lng: lng, acc: acc, dist: Math.round(dist) };
 
   // Only "In" must be done at the office. The other buttons work anywhere,
   // but their location is still required and saved in the Log.
   if (req.step === 'in') {
     if (!(acc > 0) || acc > 300) {
-      log_(ss, ctx.name, req.step, 'location_not_precise', geo, ctx.code);
+      log_(ctx.name, req.step, 'location_not_precise', geo, ctx.code, t0);
       return { ok: false, error: 'location_not_precise', accuracy: Math.round(acc) };
     }
     if (dist > radius + Math.min(acc, 50)) {
-      log_(ss, ctx.name, req.step, 'outside_office', geo, ctx.code);
+      log_(ctx.name, req.step, 'outside_office', geo, ctx.code, t0);
       return { ok: false, error: 'outside_office', distance: Math.round(dist) };
     }
   }
 
-  var sh = monthSheet_(ctx);
-  var now = new Date();
-  var day = Number(Utilities.formatDate(now, TZ, 'd'));
+  var m = readMonth_(ctx);
+  var day = Number(Utilities.formatDate(m.now, TZ, 'd'));
   var row = FIRST_ROW + day - 1;
-  var cur = sh.getRange(row, 1, 1, STATUS_COL).getDisplayValues()[0];
-  var times = STEPS.map(function (s) { return cur[s.col - 1]; });
+  var times = STEPS.map(function (s) { return m.grid[row - 1][s.col - 1]; });
   var next = nextStep_(times);
   if (next === -1 || STEPS[next].key !== req.step) {
-    log_(ss, ctx.name, req.step, 'out_of_order', geo, ctx.code);
-    return { ok: false, error: 'out_of_order', state: state_(ctx) };
+    log_(ctx.name, req.step, 'out_of_order', geo, ctx.code, t0);
+    return { ok: false, error: 'out_of_order', state: state_(ctx, m) };
   }
 
-  var h = Number(Utilities.formatDate(now, TZ, 'H'));
-  var mi = Number(Utilities.formatDate(now, TZ, 'm'));
-  var se = Number(Utilities.formatDate(now, TZ, 's'));
-  var cell = sh.getRange(row, STEPS[next].col);
-  cell.setValue((h * 3600 + mi * 60 + se) / 86400);
-  cell.setNumberFormat('h:mm am/pm');
+  var h = Number(Utilities.formatDate(m.now, TZ, 'H'));
+  var mi = Number(Utilities.formatDate(m.now, TZ, 'm'));
+  var se = Number(Utilities.formatDate(m.now, TZ, 's'));
+  m.sh.getRange(row, STEPS[next].col).setNumberFormat('h:mm am/pm').setValue((h * 3600 + mi * 60 + se) / 86400);
   SpreadsheetApp.flush();
 
-  log_(ss, ctx.name, req.step, 'recorded', geo, ctx.code);
-  var st = state_(ctx);
+  // Re-read only today's row (the status formula has recalculated).
+  m.grid[row - 1] = m.sh.getRange(row, 1, 1, 13).getDisplayValues()[0];
+  log_(ctx.name, req.step, 'recorded', geo, ctx.code, t0);
+  var st = state_(ctx, m);
   st.recorded = STEPS[next].label;
   return st;
 }
@@ -295,32 +343,18 @@ function distanceMeters_(lat1, lng1, lat2, lng2) {
   return 2 * R * Math.asin(Math.sqrt(a));
 }
 
-function log_(ss, name, action, result, geo, code) {
-  var sh = ss.getSheetByName('Log');
-  sh.appendRow([
+function log_(name, action, result, geo, code, t0) {
+  ss_().getSheetByName('Log').appendRow([
     Utilities.formatDate(new Date(), TZ, 'dd-MM-yyyy HH:mm:ss'), name, action, result,
     geo ? geo.lat : '', geo ? geo.lng : '', geo ? Math.round(geo.acc) : '', geo ? geo.dist : '', code || '',
-    geo ? 'https://maps.google.com/?q=' + geo.lat + ',' + geo.lng : ''
+    geo ? 'https://maps.google.com/?q=' + geo.lat + ',' + geo.lng : '',
+    t0 ? Date.now() - t0 : ''
   ]);
-}
-
-function configValue_(key) {
-  var v = ss_().getSheetByName('Config').getDataRange().getValues();
-  for (var i = 1; i < v.length; i++) if (String(v[i][0]) === key) return v[i][1];
-  return '';
 }
 
 /* ------------------------------------------------------------------ */
 /* Month handling                                                      */
 /* ------------------------------------------------------------------ */
-
-/** Returns the employee's live sheet, moving it to the current month first if needed. */
-function monthSheet_(ctx) {
-  var sh = ctx.ss.getSheetByName(ctx.sheet);
-  if (!sh) throw new Error('Sheet not found: ' + ctx.sheet);
-  rolloverIfNeeded_(ctx.ss, sh);
-  return sh;
-}
 
 /** Runs every night (trigger made by setup). */
 function monthlyRollover() {

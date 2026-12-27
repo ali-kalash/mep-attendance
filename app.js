@@ -86,6 +86,8 @@
 
   function render(st) {
     current = st;
+    try { localStorage.setItem('mep_att_state_' + token, JSON.stringify(st)); } catch (e) {}
+    if (st.next) warmLocation(); else stopLocation();
     $('hello').textContent = greeting() + ', ' + st.name;
     $('dateText').textContent = st.today;
 
@@ -157,24 +159,36 @@
 
     if (!navigator.geolocation) { done(); alertMsg('This browser cannot share location. Please use Chrome or Safari.'); return; }
 
-    navigator.geolocation.getCurrentPosition(function (pos) {
+    var send = function (pos) {
       btn.querySelector('.sub').textContent = 'Saving…';
       call({ action: 'punch', step: step, lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy })
         .then(function (res) {
           busy = false;
           if (res.ok) { render(res); alertMsg(res.recorded + ' recorded at ' + res.serverTime + '.', true); return; }
-          if (res.error === 'outside_office') { done(); alertMsg('You seem to be outside the office (about ' + res.distance + ' m away). Attendance can only be recorded at the office.'); return; }
+          if (res.error === 'outside_office') { done(); alertMsg('You seem to be outside the office (about ' + res.distance + ' m away). "In" can only be recorded at the office.'); return; }
           if (res.error === 'location_not_precise') { done(); alertMsg('Your location is not precise enough (about ' + res.accuracy + ' m). Turn on Precise Location for your browser, then try again.'); return; }
           if (res.error === 'out_of_order' && res.state) { render(res.state); alertMsg('This step was already recorded. The page is now up to date.'); return; }
           if (res.error === 'no_location') { done(); alertMsg('Location was not received. Please try again.'); return; }
           handleError(res);
         })
         .catch(function () { done(); alertMsg('No connection to the server. Please try again.'); });
+    };
+
+    // Use the location the phone already found while the page was open, if it is recent.
+    var fresh = lastPos && (Date.now() - lastPos.at < 60000) && (step !== 'in' || lastPos.coords.accuracy <= 100);
+    if (fresh) { send(lastPos); return; }
+
+    var precise = step === 'in';
+    navigator.geolocation.getCurrentPosition(function (pos) {
+      lastPos = { coords: pos.coords, at: Date.now() };
+      send(lastPos);
     }, function (err) {
+      if (!precise && lastPos) { send(lastPos); return; }   // any earlier fix is enough away from the office
       done();
       if (err.code === 1) alertMsg('Location permission is off. Allow location for this page in your browser settings, then try again.');
       else alertMsg('Could not get your location. Move near a window or turn on Wi-Fi, then try again.');
-    }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+    }, precise ? { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
+               : { enableHighAccuracy: false, timeout: 8000, maximumAge: 300000 });
 
     function done() { busy = false; if (current) render(current); }
   }
@@ -195,6 +209,31 @@
     $('clock').textContent = (h % 12 || 12) + ':' + String(m).padStart(2, '0') + ' ' + ap;
   }
 
+  /* ---------- location found in the background while the page is open ---------- */
+  var lastPos = null, watchId = null;
+  function warmLocation() {
+    if (watchId !== null || !navigator.geolocation) return;
+    try {
+      watchId = navigator.geolocation.watchPosition(function (pos) {
+        lastPos = { coords: pos.coords, at: Date.now() };
+      }, function () {}, { enableHighAccuracy: true, maximumAge: 30000, timeout: 60000 });
+    } catch (e) {}
+  }
+  function stopLocation() {
+    if (watchId !== null) { try { navigator.geolocation.clearWatch(watchId); } catch (e) {} watchId = null; }
+  }
+
+  /* Show the last known screen at once, then refresh it from the server. */
+  function showCached() {
+    try {
+      var st = JSON.parse(localStorage.getItem('mep_att_state_' + token) || 'null');
+      var today = new Date();
+      var iso = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+      if (st && st.date === iso) { render(st); return true; }
+    } catch (e) {}
+    return false;
+  }
+
   function pinKeyInAddress() {
     if (params.get('d')) return;
     params.set('d', deviceKey());
@@ -205,6 +244,7 @@
     if (!token) { message('Link not recognised', 'Please open the personal link that Ali sent you.', null, '#8A3B1C'); return; }
     if (!API || API.indexOf('https://') !== 0) { message('Not set up yet', 'The attendance server address is missing.', null, '#8A3B1C'); return; }
     pinKeyInAddress();
+    if ($('vMain').hidden) showCached();
     call({ action: 'state' }).then(function (res) {
       if (res.ok) render(res); else handleError(res);
     }).catch(function () { handleError(null); });
