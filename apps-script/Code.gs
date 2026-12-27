@@ -106,6 +106,7 @@ function doPost(e) {
   var req;
   try { req = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'bad_request' }); }
   try {
+    if (req.action === 'admin') { var a = admin_(req); a.ms = Date.now() - t0; return json_(a); }
     var ctx = context_(req);
     if (ctx.error) return json_({ ok: false, error: ctx.error, code: ctx.code });
     var out;
@@ -171,6 +172,17 @@ function clearCache() {
   CacheService.getScriptCache().removeAll(['employees', 'config']);
 }
 
+/** Run once from the editor: makes the admin key and puts it in Config (row AdminKey). */
+function makeAdminKey() {
+  var cfg = ss_().getSheetByName('Config');
+  var v = cfg.getDataRange().getValues();
+  for (var i = 1; i < v.length; i++) if (v[i][0] === 'AdminKey' && v[i][1]) return v[i][1];
+  var key = newToken_() + newToken_();
+  cfg.appendRow(['AdminKey', key, 'Secret key of the admin page. Admin link = PageUrl + admin.html?a=KEY']);
+  clearCache();
+  return key;
+}
+
 /* ------------------------------------------------------------------ */
 /* Who is calling, and is this phone approved?                         */
 /* ------------------------------------------------------------------ */
@@ -230,13 +242,18 @@ function readMonth_(ctx) {
   var sh = ss_().getSheetByName(ctx.sheet);
   if (!sh) throw new Error('Sheet not found: ' + ctx.sheet);
   var now = new Date();
-  var ym = Utilities.formatDate(now, TZ, 'yyyy-MM');
-  var c = CacheService.getScriptCache();
-  if (c.get('month:' + ctx.sheet) !== ym) {
-    rolloverIfNeeded_(ss_(), sh);
-    c.put('month:' + ctx.sheet, ym, 21600);
-  }
+  checkMonth_(sh);
   return { sh: sh, now: now, grid: sh.getRange('A1:M33').getDisplayValues() };
+}
+
+/** Moves the sheet to the new month if needed; checked at most once every 6 hours per sheet. */
+function checkMonth_(sh) {
+  var ym = Utilities.formatDate(new Date(), TZ, 'yyyy-MM');
+  var c = CacheService.getScriptCache();
+  if (c.get('month:' + sh.getName()) !== ym) {
+    rolloverIfNeeded_(ss_(), sh);
+    c.put('month:' + sh.getName(), ym, 21600);
+  }
 }
 
 function state_(ctx, m) {
@@ -402,4 +419,292 @@ function rolloverIfNeeded_(ss, sh) {
   sh.getRange('C3:G33').clearContent();
   sh.getRange('I3:J33').clearContent();
   sh.getRange('A1').setValue(new Date(cy, cm - 1, 1));
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Admin page (Ali): full control from phone or laptop                 */
+/* ------------------------------------------------------------------ */
+
+var ADMIN_NAME = 'Admin';
+var LEAVE_VALUES = ['', 'Leave', 'Absent', 'Present'];
+
+function admin_(req) {
+  var key = String(configValue_('AdminKey') || '');
+  if (!key || String(req.admin || '') !== key) return { ok: false, error: 'unknown_link' };
+  var device = String(req.device || '');
+  if (!/^[A-Za-z0-9-]{16,64}$/.test(device)) return { ok: false, error: 'bad_request' };
+  var code = device.replace(/-/g, '').slice(0, 6).toUpperCase();
+
+  var c = CacheService.getScriptCache();
+  var ck = 'adm:' + device;
+  if (c.get(ck) !== 'Approved') {
+    var devSh = ss_().getSheetByName('Devices');
+    var devs = devSh.getDataRange().getValues();
+    var status = null;
+    for (var j = 1; j < devs.length; j++) {
+      if (String(devs[j][1]) === ADMIN_NAME && String(devs[j][3]) === device) { status = String(devs[j][5] || 'Pending'); break; }
+    }
+    if (status === null) {
+      devSh.appendRow([new Date(), ADMIN_NAME, code, device, String(req.ua || '').slice(0, 200), 'Pending']);
+      log_(ADMIN_NAME, 'register', 'pending', null, code, null);
+      notify_(ADMIN_NAME, code);
+      status = 'Pending';
+    }
+    if (status === 'Rejected') return { ok: false, error: 'device_rejected', code: code };
+    if (status !== 'Approved') return { ok: false, error: 'device_pending', code: code };
+    c.put(ck, 'Approved', CACHE_SECONDS);
+  }
+
+  var op = String(req.op || '');
+  var reads = { overview: adminOverview_, month: adminMonth_, devices: adminDevices_, log: adminLog_ };
+  if (reads[op]) return reads[op](req);
+
+  var writes = { setDay: adminSetDay_, setDevice: adminSetDevice_, addEmployee: adminAddEmployee_,
+                 endEmployee: adminEndEmployee_, setSettings: adminSetSettings_, setConfig: adminSetConfig_ };
+  if (!writes[op]) return { ok: false, error: 'bad_request' };
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var out = writes[op](req);
+    if (out.ok) log_(ADMIN_NAME, 'admin:' + op, String(req.sheet || req.name || req.deviceKey || ''), null, code, null);
+    return out;
+  } finally { lock.releaseLock(); }
+}
+
+/** Employees tab rows, uncached (admin must always see the truth). */
+function employeeRows_() {
+  var v = ss_().getSheetByName('Employees').getDataRange().getValues();
+  var out = [];
+  for (var i = 1; i < v.length; i++) {
+    if (v[i][1]) out.push({ row: i + 1, name: String(v[i][0]), token: String(v[i][1]), sheet: String(v[i][2]) });
+  }
+  return out;
+}
+
+function pageUrl_() {
+  var u = String(configValue_('PageUrl') || '');
+  return u && u.slice(-1) !== '/' ? u + '/' : u;
+}
+
+function adminOverview_() {
+  var now = new Date();
+  var day = Number(Utilities.formatDate(now, TZ, 'd'));
+  var emps = employeeRows_().map(function (e) {
+    var sh = ss_().getSheetByName(e.sheet);
+    if (!sh) return { name: e.name, sheet: e.sheet, missing: true };
+    checkMonth_(sh);
+    var r = sh.getRange(FIRST_ROW + day - 1, 1, 1, 10).getDisplayValues()[0];
+    return { name: e.name, sheet: e.sheet, link: pageUrl_() + '?k=' + e.token,
+             t: [r[2], r[3], r[4], r[5]], leave: r[6], status: r[7], notes: r[9] };
+  });
+  var pending = adminDevices_().devices.filter(function (d) { return d.status === 'Pending'; }).length;
+  return {
+    ok: true,
+    today: Utilities.formatDate(now, TZ, 'EEEE d MMMM yyyy'),
+    serverTime: Utilities.formatDate(now, TZ, 'h:mm a'),
+    employees: emps,
+    pendingDevices: pending,
+    config: { RadiusMeters: configValue_('RadiusMeters'), NotifyEmail: configValue_('NotifyEmail') }
+  };
+}
+
+function sheetOf_(name) {
+  var ok = employeeRows_().some(function (e) { return e.sheet === name; });
+  var sh = ok ? ss_().getSheetByName(name) : null;
+  if (!sh) throw new Error('Sheet not found: ' + name);
+  return sh;
+}
+
+function adminMonth_(req) {
+  var sh = sheetOf_(String(req.sheet));
+  checkMonth_(sh);
+  var g = sh.getRange('A1:M33').getDisplayValues();
+  var days = [], count = {};
+  for (var r = FIRST_ROW - 1; r < 33; r++) {
+    if (!g[r][1]) continue;
+    days.push({ day: r - FIRST_ROW + 2, name: g[r][0], date: g[r][1], t: [g[r][2], g[r][3], g[r][4], g[r][5]],
+                leave: g[r][6], status: g[r][7], approved: g[r][8], notes: g[r][9] });
+    if (g[r][7]) count[g[r][7]] = (count[g[r][7]] || 0) + 1;
+  }
+  return {
+    ok: true, sheet: sh.getName(), month: g[0][0], days: days, count: count,
+    settings: { start: g[2][12], absentFrom: g[3][12], bout: g[4][12], bin: g[5][12], out: g[6][12], startDate: g[7][12], endDate: g[8][12] }
+  };
+}
+
+/** "9", "9:05", "9:05 pm", "21:05" -> day fraction. "" -> "". Anything else -> null. */
+function parseTime_(s) {
+  s = String(s == null ? '' : s).trim().toLowerCase();
+  if (!s) return '';
+  var m = s.match(/^(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|ص|م)?$/);
+  if (!m) return null;
+  var h = Number(m[1]), mi = Number(m[2] || 0), ap = m[3];
+  if (ap === 'pm' || ap === 'م') { if (h < 12) h += 12; }
+  else if ((ap === 'am' || ap === 'ص') && h === 12) h = 0;
+  if (h > 23 || mi > 59) return null;
+  return (h * 60 + mi) / 1440;
+}
+
+/** "26-12-2026" or "2026-12-26" -> Date (midnight). "" -> "". Bad -> null. */
+function parseDate_(s) {
+  s = String(s == null ? '' : s).trim();
+  if (!s) return '';
+  var m = s.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})$/);
+  if (m) return new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+  m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return null;
+}
+
+function adminSetDay_(req) {
+  var sh = sheetOf_(String(req.sheet));
+  var day = Number(req.day);
+  if (!(day >= 1 && day <= 31)) return { ok: false, error: 'bad_request' };
+  var row = FIRST_ROW + day - 1;
+  if (!sh.getRange(row, 2).getDisplayValue()) return { ok: false, error: 'bad_request' };
+
+  var times = (req.t || []).map(parseTime_);
+  if (times.length !== 4 || times.some(function (x) { return x === null; })) return { ok: false, error: 'bad_time' };
+  var leave = String(req.leave || '');
+  if (LEAVE_VALUES.indexOf(leave) < 0) return { ok: false, error: 'bad_request' };
+  var approved = parseTime_(req.approved);
+  if (approved === null) return { ok: false, error: 'bad_time' };
+
+  sh.getRange(row, 3, 1, 4).setNumberFormat('h:mm am/pm').setValues([times]);
+  sh.getRange(row, 7).setValue(leave);
+  sh.getRange(row, 9).setNumberFormat('h:mm am/pm').setValue(approved);
+  sh.getRange(row, 10).setValue(String(req.notes || '').slice(0, 300));
+  SpreadsheetApp.flush();
+  return adminMonth_(req);
+}
+
+function adminSetSettings_(req) {
+  var sh = sheetOf_(String(req.sheet));
+  var s = req.settings || {};
+  var t = [s.start, s.absentFrom, s.bout, s.bin, s.out].map(parseTime_);
+  if (t.some(function (x) { return x === null || x === ''; })) return { ok: false, error: 'bad_time' };
+  var sd = parseDate_(s.startDate), ed = parseDate_(s.endDate);
+  if (sd === null || ed === null) return { ok: false, error: 'bad_date' };
+  sh.getRange('M3:M7').setNumberFormat('h:mm am/pm').setValues(t.map(function (x) { return [x]; }));
+  sh.getRange('M8:M9').setNumberFormat('dd-mm-yyyy').setValues([[sd], [ed]]);
+  SpreadsheetApp.flush();
+  return adminMonth_(req);
+}
+
+function adminDevices_() {
+  var v = ss_().getSheetByName('Devices').getDataRange().getDisplayValues();
+  var list = [];
+  for (var i = 1; i < v.length; i++) {
+    if (!v[i][3]) continue;
+    list.push({ registered: v[i][0], name: v[i][1], code: v[i][2], key: v[i][3], info: phoneName_(v[i][4]), status: v[i][5] || 'Pending' });
+  }
+  return { ok: true, devices: list.reverse() };
+}
+
+function phoneName_(ua) {
+  ua = String(ua || '');
+  if (/iPhone/.test(ua)) return 'iPhone';
+  if (/iPad/.test(ua)) return 'iPad';
+  if (/Android/.test(ua)) return 'Android';
+  if (/Windows/.test(ua)) return 'Windows';
+  if (/Mac OS X/.test(ua)) return 'Mac';
+  return ua.slice(0, 30);
+}
+
+function adminSetDevice_(req) {
+  var status = String(req.status || '');
+  if (['Approved', 'Rejected', 'Delete'].indexOf(status) < 0) return { ok: false, error: 'bad_request' };
+  var sh = ss_().getSheetByName('Devices');
+  var v = sh.getDataRange().getValues();
+  for (var i = v.length - 1; i >= 1; i--) {
+    if (String(v[i][3]) !== String(req.deviceKey)) continue;
+    if (status === 'Delete') sh.deleteRow(i + 1); else sh.getRange(i + 1, 6).setValue(status);
+    forgetDevice_(String(v[i][1]), String(v[i][3]));
+    return adminDevices_();
+  }
+  return { ok: false, error: 'not_found' };
+}
+
+/** Drops the 10-minute "approved" memory for a device, so a change works at once. */
+function forgetDevice_(name, device) {
+  var c = CacheService.getScriptCache();
+  c.remove('adm:' + device);
+  employeeRows_().forEach(function (e) { if (e.name === name) c.remove('dev:' + e.token + ':' + device); });
+}
+
+function adminAddEmployee_(req) {
+  var name = String(req.name || '').trim();
+  if (!/^[A-Za-z][A-Za-z .'-]{0,29}$/.test(name)) return { ok: false, error: 'bad_name' };
+  var start = parseDate_(req.start);
+  if (!start) return { ok: false, error: 'bad_date' };
+  var ss = ss_();
+  if (ss.getSheetByName(name)) return { ok: false, error: 'name_taken' };
+  var emps = employeeRows_();
+  if (emps.some(function (e) { return e.name.toLowerCase() === name.toLowerCase(); })) return { ok: false, error: 'name_taken' };
+
+  // Template: the first employee sheet that exists (same columns, formulas, colours).
+  var tpl = null;
+  for (var i = 0; i < emps.length && !tpl; i++) tpl = ss.getSheetByName(emps[i].sheet);
+  if (!tpl) tpl = ss.getSheetByName('Test');
+  var sh = tpl.copyTo(ss).setName(name);
+  ss.setActiveSheet(sh); ss.moveActiveSheet(emps.length + 1);
+  sh.getRange('C3:G33').clearContent();
+  sh.getRange('I3:J33').clearContent();
+  sh.getRange('M8:M9').clearContent();
+  sh.getRange('M8').setNumberFormat('dd-mm-yyyy').setValue(start);
+
+  var empSh = ss.getSheetByName('Employees');
+  var token = newToken_();
+  var r = empSh.getLastRow() + 1;
+  empSh.getRange(r, 1, 1, 3).setValues([[name, token, name]]);
+  empSh.getRange(r, 4).setFormula('=IF(Config!$B$5="","",Config!$B$5&"?k="&B' + r + ')');
+  CacheService.getScriptCache().remove('employees');
+  return { ok: true, name: name, link: pageUrl_() + '?k=' + token };
+}
+
+/** Last day of work: sets End date, removes the person from Employees (link stops), rejects her phones. Sheet stays as a record. */
+function adminEndEmployee_(req) {
+  var e = null;
+  employeeRows_().forEach(function (x) { if (x.sheet === String(req.sheet)) e = x; });
+  if (!e) return { ok: false, error: 'not_found' };
+  var end = parseDate_(req.end);
+  if (!end) return { ok: false, error: 'bad_date' };
+  var sh = ss_().getSheetByName(e.sheet);
+  if (sh) sh.getRange('M9').setNumberFormat('dd-mm-yyyy').setValue(end);
+  var dev = ss_().getSheetByName('Devices');
+  var v = dev.getDataRange().getValues();
+  for (var i = 1; i < v.length; i++) {
+    if (String(v[i][1]) === e.name) { dev.getRange(i + 1, 6).setValue('Rejected'); forgetDevice_(e.name, String(v[i][3])); }
+  }
+  ss_().getSheetByName('Employees').deleteRow(e.row);
+  CacheService.getScriptCache().remove('employees');
+  return { ok: true };
+}
+
+function adminSetConfig_(req) {
+  var allowed = { RadiusMeters: 1, NotifyEmail: 1 };
+  var sh = ss_().getSheetByName('Config');
+  var v = sh.getDataRange().getValues();
+  var changes = req.config || {};
+  Object.keys(changes).forEach(function (k) {
+    if (!allowed[k]) return;
+    var val = k === 'RadiusMeters' ? Math.max(30, Math.min(2000, Number(changes[k]) || 150)) : String(changes[k]).trim();
+    for (var i = 1; i < v.length; i++) if (v[i][0] === k) sh.getRange(i + 1, 2).setValue(val);
+  });
+  CacheService.getScriptCache().remove('config');
+  _cfg = null;
+  return { ok: true };
+}
+
+function adminLog_(req) {
+  var sh = ss_().getSheetByName('Log');
+  var last = sh.getLastRow();
+  var n = Math.min(Number(req.limit) || 100, 300, Math.max(last - 1, 0));
+  if (!n) return { ok: true, rows: [] };
+  var v = sh.getRange(last - n + 1, 1, n, 11).getDisplayValues().reverse();
+  var who = String(req.name || '');
+  var rows = v.filter(function (r) { return !who || r[1] === who; })
+              .map(function (r) { return { time: r[0], name: r[1], action: r[2], result: r[3], dist: r[7], code: r[8], map: r[9], ms: r[10] }; });
+  return { ok: true, rows: rows };
 }
