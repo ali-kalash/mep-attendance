@@ -70,7 +70,7 @@ function setup() {
   dev.getRange('F2:F500').setDataValidation(rule);
 
   var log = getOrCreate_(ss, 'Log', ['Server time', 'Employee', 'Action', 'Result', 'Latitude', 'Longitude', 'Accuracy (m)', 'Distance (m)', 'Device code', 'Map', 'Server ms']);
-  log.hideSheet();
+  // Log stays visible (Ali's choice).
 
   // Daily check that moves each employee sheet to the new month.
   ScriptApp.getProjectTriggers().forEach(function (t) {
