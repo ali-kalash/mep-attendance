@@ -171,12 +171,13 @@
       '<div class="two"><label>Leave (الحالة اليدوية)<select id="lv">' + opt + '</select></label>' +
       '<label>Approved in (وقت بداية مسموح)<input id="ap" value="' + esc(d.approved) + '" placeholder="10:00 am"></label></div>' +
       '<label>Notes<input id="nt" value="' + esc(d.notes) + '"></label>' +
+      '<label>سبب التعديل (يُحفظ في السجل)<input id="rs" placeholder="مثال: ضغطت Out بالخطأ"></label>' +
       '<p class="hint">اترك الخانة فارغة لمسح الوقت. أمثلة: 9:05 am، 2 pm، 14:30.</p>' +
       '<div class="row-actions"><button class="btn primary" id="save">حفظ</button><button class="btn danger" id="clr">مسح اليوم</button></div></div>');
     function send(clear) {
       var body = { sheet: month.sheet, day: n,
         t: clear ? ['', '', '', ''] : [0, 1, 2, 3].map(function (i) { return $('t' + i).value; }),
-        leave: clear ? '' : $('lv').value, approved: clear ? '' : $('ap').value, notes: clear ? '' : $('nt').value };
+        leave: clear ? '' : $('lv').value, approved: clear ? '' : $('ap').value, notes: clear ? '' : $('nt').value, reason: $('rs').value };
       $('save').disabled = $('clr').disabled = true;
       call('setDay', body).then(function (res) {
         if (!res.ok) { $('save').disabled = $('clr').disabled = false; return fail(res); }
@@ -286,15 +287,15 @@
 
   /* ---------- Log ---------- */
   var ACT = { in: 'In', bout: 'Break out', bin: 'Break in', out: 'Out', register: 'تسجيل جهاز' };
-  var RES = { recorded: 'سُجّل', pending: 'بانتظار الموافقة', outside_office: 'خارج المكتب', location_not_precise: 'الموقع غير دقيق', out_of_order: 'بغير الترتيب', no_location: 'بلا موقع' };
+  var RES = { manual: 'يدوي', recorded: 'سُجّل', pending: 'بانتظار الموافقة', outside_office: 'خارج المكتب', location_not_precise: 'الموقع غير دقيق', out_of_order: 'بغير الترتيب', no_location: 'بلا موقع' };
   function loadLog() {
     $('pane').innerHTML = '<div class="card center"><p class="muted">جارٍ التحميل…</p></div>';
     call('log', { limit: 150 }).then(function (res) {
       if (!res.ok) return fail(res);
-      $('pane').innerHTML = '<div class="card scroll"><table class="mtable"><thead><tr><th>Time</th><th>Who</th><th>Action</th><th>Result</th><th>m from office</th><th>Map</th><th>Server ms</th></tr></thead><tbody>' +
+      $('pane').innerHTML = '<div class="card scroll"><table class="mtable"><thead><tr><th>Time</th><th>Who</th><th>Action</th><th>Result</th><th>m from office</th><th>Map</th><th>Server ms</th><th>Note</th></tr></thead><tbody>' +
         res.rows.map(function (r) {
           return '<tr><td>' + esc(r.time) + '</td><td>' + esc(r.name) + '</td><td>' + esc(ACT[r.action] || r.action) + '</td><td>' + esc(RES[r.result] || r.result) + '</td><td>' + esc(r.dist) + '</td><td>' +
-            (r.map ? '<a href="' + esc(r.map) + '" target="_blank" rel="noopener">خريطة</a>' : '') + '</td><td>' + esc(r.ms) + '</td></tr>';
+            (r.map ? '<a href="' + esc(r.map) + '" target="_blank" rel="noopener">خريطة</a>' : '') + '</td><td>' + esc(r.ms) + '</td><td>' + esc(r.note) + '</td></tr>';
         }).join('') + '</tbody></table></div>';
     }).catch(fail);
   }

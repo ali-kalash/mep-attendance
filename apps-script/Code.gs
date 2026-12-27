@@ -69,7 +69,7 @@ function setup() {
   var rule = SpreadsheetApp.newDataValidation().requireValueInList(['Pending', 'Approved', 'Rejected'], true).build();
   dev.getRange('F2:F500').setDataValidation(rule);
 
-  var log = getOrCreate_(ss, 'Log', ['Server time', 'Employee', 'Action', 'Result', 'Latitude', 'Longitude', 'Accuracy (m)', 'Distance (m)', 'Device code', 'Map', 'Server ms']);
+  var log = getOrCreate_(ss, 'Log', ['Server time', 'Employee', 'Action', 'Result', 'Latitude', 'Longitude', 'Accuracy (m)', 'Distance (m)', 'Device code', 'Map', 'Server ms', 'Note']);
   // Log stays visible (Ali's choice).
 
   // Daily check that moves each employee sheet to the new month.
@@ -360,12 +360,12 @@ function distanceMeters_(lat1, lng1, lat2, lng2) {
   return 2 * R * Math.asin(Math.sqrt(a));
 }
 
-function log_(name, action, result, geo, code, t0) {
+function log_(name, action, result, geo, code, t0, note) {
   ss_().getSheetByName('Log').appendRow([
     Utilities.formatDate(new Date(), TZ, 'dd-MM-yyyy HH:mm:ss'), name, action, result,
     geo ? geo.lat : '', geo ? geo.lng : '', geo ? Math.round(geo.acc) : '', geo ? geo.dist : '', code || '',
     geo ? 'https://maps.google.com/?q=' + geo.lat + ',' + geo.lng : '',
-    t0 ? Date.now() - t0 : ''
+    t0 ? Date.now() - t0 : '', note || ''
   ]);
 }
 
@@ -467,7 +467,7 @@ function admin_(req) {
   lock.waitLock(20000);
   try {
     var out = writes[op](req);
-    if (out.ok) log_(ADMIN_NAME, 'admin:' + op, String(req.sheet || req.name || req.deviceKey || ''), null, code, null);
+    if (out.ok && op !== 'setDay') log_(ADMIN_NAME, 'admin:' + op, String(req.sheet || req.name || req.deviceKey || ''), null, code, null);
     return out;
   } finally { lock.releaseLock(); }
 }
@@ -571,11 +571,23 @@ function adminSetDay_(req) {
   var approved = parseTime_(req.approved);
   if (approved === null) return { ok: false, error: 'bad_time' };
 
+  // Every change is written to the Log as a "manual" line: who it is for, the day, old -> new, and the reason.
+  var before = sh.getRange(row, 1, 1, 10).getDisplayValues()[0];
+  var dateText = before[1];
   sh.getRange(row, 3, 1, 4).setNumberFormat('h:mm am/pm').setValues([times]);
   sh.getRange(row, 7).setValue(leave);
   sh.getRange(row, 9).setNumberFormat('h:mm am/pm').setValue(approved);
   sh.getRange(row, 10).setValue(String(req.notes || '').slice(0, 300));
   SpreadsheetApp.flush();
+  var after = sh.getRange(row, 1, 1, 10).getDisplayValues()[0];
+  var fields = [[2, 'in'], [3, 'bout'], [4, 'bin'], [5, 'out'], [6, 'leave'], [8, 'approved in'], [9, 'notes']];
+  var reason = String(req.reason || '').slice(0, 200);
+  var name = employeeRows_().filter(function (e) { return e.sheet === sh.getName(); }).map(function (e) { return e.name; })[0] || sh.getName();
+  fields.forEach(function (f) {
+    if (before[f[0]] === after[f[0]]) return;
+    log_(name, f[1], 'manual', null, 'Admin', null,
+      'For ' + dateText + ': ' + (before[f[0]] || '(empty)') + ' -> ' + (after[f[0]] || '(empty)') + (reason ? ' | ' + reason : ''));
+  });
   return adminMonth_(req);
 }
 
@@ -702,9 +714,9 @@ function adminLog_(req) {
   var last = sh.getLastRow();
   var n = Math.min(Number(req.limit) || 100, 300, Math.max(last - 1, 0));
   if (!n) return { ok: true, rows: [] };
-  var v = sh.getRange(last - n + 1, 1, n, 11).getDisplayValues().reverse();
+  var v = sh.getRange(last - n + 1, 1, n, 12).getDisplayValues().reverse();
   var who = String(req.name || '');
   var rows = v.filter(function (r) { return !who || r[1] === who; })
-              .map(function (r) { return { time: r[0], name: r[1], action: r[2], result: r[3], dist: r[7], code: r[8], map: r[9], ms: r[10] }; });
+              .map(function (r) { return { time: r[0], name: r[1], action: r[2], result: r[3], dist: r[7], code: r[8], map: r[9], ms: r[10], note: r[11] }; });
   return { ok: true, rows: rows };
 }
